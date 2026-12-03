@@ -1,0 +1,575 @@
+
+# ============================================================
+# MARKETING MIX MODEL ASSIGNMENT
+# One complete file covering all five stages
+# ============================================================
+
+from pathlib import Path
+import warnings
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from scipy.optimize import minimize
+
+warnings.filterwarnings("ignore")
+
+# ------------------------------------------------------------
+# 0. FILE LOCATIONS AND SETTINGS
+# ------------------------------------------------------------
+
+# The code looks for your files in:
+# Windows: C:\Users\YourName\Downloads\Mamaearth_Assignment
+
+DATA_FOLDER = Path.home() / "Downloads" / "Mamaearth_Assignment"
+
+DATA_FILE = DATA_FOLDER / "mmm_weekly_data.csv"
+LIFT_FILE = DATA_FOLDER / "lift_test_results.csv"
+
+OUTPUT_FOLDER = DATA_FOLDER / "assignment_outputs"
+OUTPUT_FOLDER.mkdir(exist_ok=True)
+
+CHANNELS = [
+    "meta_spend",
+    "google_search_spend",
+    "youtube_spend",
+    "influencer_spend",
+    "tv_spend",
+    "amazon_ads_spend"
+]
+
+CONTROL_COLUMNS = [
+    "avg_discount_pct",
+    "price_index",
+    "festive_flag",
+    "marketplace_sale_flag",
+    "competitor_promo_flag",
+    "new_launch_flag",
+    "brand_search_index",
+    "organic_traffic_index"
+]
+
+TARGET = "revenue_inr"
+
+print("\nMARKETING MIX MODEL ASSIGNMENT")
+print("Starting analysis...\n")
+
+# Check that the input files exist
+if not DATA_FILE.exists():
+    raise FileNotFoundError(
+        f"Cannot find {DATA_FILE}\n"
+        "Please put mmm_weekly_data.csv inside the "
+        "Mamaearth_Assignment folder."
+    )
+
+if not LIFT_FILE.exists():
+    raise FileNotFoundError(
+        f"Cannot find {LIFT_FILE}\n"
+        "Please put lift_test_results.csv inside the "
+        "Mamaearth_Assignment folder."
+    )
+
+df = pd.read_csv(DATA_FILE)
+lift = pd.read_csv(LIFT_FILE)
+
+df["week_start"] = pd.to_datetime(df["week_start"], errors="coerce")
+df = df.sort_values("week_start").reset_index(drop=True)
+
+
+# ============================================================
+# CODE 1: DATA QUALITY AUDIT
+# ============================================================
+
+print("\n" + "=" * 60)
+print("1. DATA QUALITY AUDIT")
+print("=" * 60)
+
+print("\nDataset shape:")
+print(df.shape)
+
+print("\nFirst five rows:")
+print(df.head())
+
+print("\nMissing values by column:")
+missing_values = df.isnull().sum()
+print(missing_values)
+
+print("\nDuplicate weeks:")
+duplicate_weeks = df["week_start"].duplicated().sum()
+print(duplicate_weeks)
+
+print("\nNegative media spend values:")
+for channel in CHANNELS:
+    if channel in df.columns:
+        negative_count = (df[channel] < 0).sum()
+        print(f"{channel}: {negative_count}")
+
+print("\nZero media spend values:")
+for channel in CHANNELS:
+    if channel in df.columns:
+        zero_count = (df[channel] == 0).sum()
+        print(f"{channel}: {zero_count}")
+
+print("\nSuspiciously low Meta spend values (below ₹1,000):")
+print((df["meta_spend"] < 1000).sum())
+
+print("\nDate range:")
+print(df["week_start"].min(), "to", df["week_start"].max())
+
+# Save the audit results
+audit = pd.DataFrame({
+    "column": df.columns,
+    "missing_values": [df[col].isnull().sum() for col in df.columns],
+    "data_type": [str(df[col].dtype) for col in df.columns]
+})
+
+audit.to_csv(OUTPUT_FOLDER / "01_data_quality_audit.csv", index=False)
+
+print("\nData quality audit saved.")
+
+
+# ============================================================
+# CODE 2: BASELINE MODEL ANALYSIS
+# ============================================================
+
+print("\n" + "=" * 60)
+print("2. BASELINE MODEL ANALYSIS")
+print("=" * 60)
+
+# This is a simple OLS reference model using raw media spend.
+# It is not a replacement for running the supplied baseline_mmm.py.
+
+baseline_data = df[CHANNELS + [TARGET]].copy()
+
+baseline_data = baseline_data.replace([np.inf, -np.inf], np.nan)
+baseline_data = baseline_data.dropna()
+
+# Remove rows with negative spend for this reference model
+for channel in CHANNELS:
+    baseline_data = baseline_data[baseline_data[channel] >= 0]
+
+X_baseline = baseline_data[CHANNELS]
+y_baseline = baseline_data[TARGET]
+
+baseline_model = LinearRegression()
+baseline_model.fit(X_baseline, y_baseline)
+
+baseline_predictions = baseline_model.predict(X_baseline)
+
+baseline_r2 = r2_score(y_baseline, baseline_predictions)
+baseline_mae = mean_absolute_error(y_baseline, baseline_predictions)
+
+print("\nBaseline reference model performance:")
+print("R-squared:", round(baseline_r2, 4))
+print("Mean Absolute Error:", round(baseline_mae, 2))
+
+baseline_results = pd.DataFrame({
+    "channel": CHANNELS,
+    "coefficient": baseline_model.coef_
+})
+
+print("\nRaw spend coefficients:")
+print(baseline_results)
+
+baseline_results.to_csv(
+    OUTPUT_FOLDER / "02_baseline_coefficients.csv",
+    index=False
+)
+
+# Save the baseline predictions
+baseline_predictions_df = pd.DataFrame({
+    "actual_revenue": y_baseline.values,
+    "predicted_revenue": baseline_predictions
+})
+
+baseline_predictions_df.to_csv(
+    OUTPUT_FOLDER / "02_baseline_predictions.csv",
+    index=False
+)
+
+print("\nBaseline reference analysis saved.")
+
+
+# ============================================================
+# CODE 3: BUILD AN IMPROVED MODEL
+# ============================================================
+
+print("\n" + "=" * 60)
+print("3. BUILDING THE IMPROVED MODEL")
+print("=" * 60)
+
+model_data = df.copy()
+
+# Remove duplicate weeks, keeping the last record for each week
+model_data = model_data.drop_duplicates(
+    subset=["week_start"],
+    keep="last"
+)
+
+# Correct impossible negative spend values for modelling.
+# Original values remain unchanged in the source CSV.
+for channel in CHANNELS:
+    model_data.loc[model_data[channel] < 0, channel] = np.nan
+
+# Fill missing weekly spend values using time interpolation
+for channel in CHANNELS:
+    model_data[channel] = model_data[channel].interpolate(
+        method="linear",
+        limit_direction="both"
+    )
+
+# Fill any remaining missing spend values with the median
+for channel in CHANNELS:
+    model_data[channel] = model_data[channel].fillna(
+        model_data[channel].median()
+    )
+
+# Fill missing control variables with their median
+for column in CONTROL_COLUMNS:
+    model_data[column] = model_data[column].fillna(
+        model_data[column].median()
+    )
+
+# Create advertising carryover (adstock) variables.
+# This assumes 50% of the previous week's advertising effect
+# carries into the current week. This is an assumption to test,
+# not a proven value.
+
+for channel in CHANNELS:
+    adstock_values = []
+    previous_effect = 0
+
+    for spend in model_data[channel]:
+        current_effect = spend + (0.5 * previous_effect)
+        adstock_values.append(current_effect)
+        previous_effect = current_effect
+
+    model_data[channel + "_adstock"] = adstock_values
+
+ADSTOCK_COLUMNS = [channel + "_adstock" for channel in CHANNELS]
+
+# Log-transform advertising variables to allow diminishing returns
+for column in ADSTOCK_COLUMNS:
+    model_data[column] = np.log1p(model_data[column])
+
+# Prepare the model dataset
+features = ADSTOCK_COLUMNS + CONTROL_COLUMNS
+
+model_data = model_data.replace([np.inf, -np.inf], np.nan)
+model_data = model_data.dropna(subset=features + [TARGET])
+
+# Use log revenue as the target
+model_data["log_revenue"] = np.log1p(model_data[TARGET])
+
+X = model_data[features]
+y = model_data["log_revenue"]
+
+# Time-based train-test split:
+# Earlier 80% of weeks for training, latest 20% for testing
+split_point = int(len(model_data) * 0.8)
+
+X_train = X.iloc[:split_point]
+X_test = X.iloc[split_point:]
+
+y_train = y.iloc[:split_point]
+y_test = y.iloc[split_point:]
+
+improved_model = LinearRegression()
+improved_model.fit(X_train, y_train)
+
+# Predictions
+train_predictions = improved_model.predict(X_train)
+test_predictions = improved_model.predict(X_test)
+
+# Convert predictions back to rupees
+actual_test_revenue = np.expm1(y_test)
+predicted_test_revenue = np.expm1(test_predictions)
+
+# Model evaluation
+test_r2 = r2_score(y_test, test_predictions)
+test_mae = mean_absolute_error(
+    actual_test_revenue,
+    predicted_test_revenue
+)
+test_rmse = np.sqrt(
+    mean_squared_error(actual_test_revenue, predicted_test_revenue)
+)
+
+print("\nImproved model performance on the test period:")
+print("Test R-squared:", round(test_r2, 4))
+print("Test MAE:", round(test_mae, 2))
+print("Test RMSE:", round(test_rmse, 2))
+
+# Save actual vs predicted revenue
+prediction_results = pd.DataFrame({
+    "week_start": model_data["week_start"].iloc[split_point:].values,
+    "actual_revenue": actual_test_revenue.values,
+    "predicted_revenue": predicted_test_revenue
+})
+
+prediction_results.to_csv(
+    OUTPUT_FOLDER / "03_improved_model_predictions.csv",
+    index=False
+)
+
+# Save model coefficients
+coefficient_results = pd.DataFrame({
+    "variable": features,
+    "coefficient": improved_model.coef_
+})
+
+coefficient_results.to_csv(
+    OUTPUT_FOLDER / "03_improved_model_coefficients.csv",
+    index=False
+)
+
+# Plot actual vs predicted revenue
+plt.figure(figsize=(12, 6))
+
+plt.plot(
+    prediction_results["week_start"],
+    prediction_results["actual_revenue"],
+    label="Actual Revenue"
+)
+
+plt.plot(
+    prediction_results["week_start"],
+    prediction_results["predicted_revenue"],
+    label="Predicted Revenue"
+)
+
+plt.title("Actual vs Predicted Revenue")
+plt.xlabel("Week")
+plt.ylabel("Revenue (₹)")
+plt.legend()
+plt.xticks(rotation=45)
+plt.tight_layout()
+
+plt.savefig(
+    OUTPUT_FOLDER / "03_actual_vs_predicted.png"
+)
+
+plt.close()
+
+print("\nImproved model results and graph saved.")
+
+
+# ============================================================
+# CODE 4: JANUARY-MARCH 2026 BUDGET ALLOCATION
+# ============================================================
+
+print("\n" + "=" * 60)
+print("4. BUDGET ALLOCATION")
+print("=" * 60)
+
+TOTAL_BUDGET_CR = 16.0
+
+# Calculate each channel's average quarterly spend in 2025.
+# Spend is converted from rupees to crore rupees.
+
+data_2025 = df[
+    df["week_start"].dt.year == 2025
+].copy()
+
+average_quarterly_spend = (
+    data_2025[CHANNELS].sum() / 4 / 10000000
+)
+
+print("\n2025 average quarterly spend (₹ Cr):")
+print(average_quarterly_spend)
+
+# Minimum and maximum permitted spend:
+# Each channel must be between 50% and 150% of its
+# 2025 average quarterly spend.
+
+minimum_spend = average_quarterly_spend * 0.50
+maximum_spend = average_quarterly_spend * 1.50
+
+# Build a typical future week using average control variables
+future_controls = model_data[CONTROL_COLUMNS].mean()
+
+# Use the last observed adstock state as the starting point
+last_adstock_state = {}
+
+for channel in CHANNELS:
+    last_adstock_state[channel] = (
+        model_data[channel + "_adstock"].iloc[-1]
+    )
+
+# Function to estimate weekly revenue for a proposed budget
+def estimate_weekly_revenue(budget_cr):
+
+    future_features = {}
+
+    for column in CONTROL_COLUMNS:
+        future_features[column] = future_controls[column]
+
+    for i, channel in enumerate(CHANNELS):
+
+        # Convert quarterly crore budget to weekly rupee spend
+        weekly_spend_rupees = budget_cr[i] * 10000000 / 13
+
+        # Approximate the new adstock level
+        new_adstock = (
+            weekly_spend_rupees
+            + 0.5 * last_adstock_state[channel]
+        )
+
+        future_features[channel + "_adstock"] = np.log1p(
+            new_adstock
+        )
+
+    future_row = pd.DataFrame(
+        [future_features],
+        columns=features
+    )
+
+    predicted_log_revenue = improved_model.predict(future_row)[0]
+
+    return np.expm1(predicted_log_revenue)
+
+
+# Optimisation objective:
+# Find the budget split that maximises predicted revenue.
+def objective(budget_cr):
+    return -estimate_weekly_revenue(budget_cr)
+
+
+# Starting budget: 2025 average quarterly spend
+starting_budget = average_quarterly_spend.values.astype(float)
+
+# Make sure starting budget satisfies the ₹16 Cr total
+starting_budget = starting_budget * (
+    TOTAL_BUDGET_CR / starting_budget.sum()
+)
+
+# Bounds for each channel
+bounds = [
+    (minimum_spend.iloc[i], maximum_spend.iloc[i])
+    for i in range(len(CHANNELS))
+]
+
+# Total budget must equal ₹16 Cr
+budget_constraint = {
+    "type": "eq",
+    "fun": lambda budget: np.sum(budget) - TOTAL_BUDGET_CR
+}
+
+# Run optimisation
+result = minimize(
+    objective,
+    starting_budget,
+    method="SLSQP",
+    bounds=bounds,
+    constraints=[budget_constraint],
+    options={"maxiter": 1000, "ftol": 1e-8}
+)
+
+if not result.success:
+    raise RuntimeError(
+        "Budget optimisation did not converge: " + result.message
+    )
+
+recommended_budget = result.x
+
+budget_results = pd.DataFrame({
+    "channel": CHANNELS,
+    "2025_average_quarterly_spend_cr": average_quarterly_spend.values,
+    "minimum_allowed_cr": minimum_spend.values,
+    "maximum_allowed_cr": maximum_spend.values,
+    "recommended_budget_cr": recommended_budget
+})
+
+budget_results["change_vs_average_percent"] = (
+    (
+        budget_results["recommended_budget_cr"]
+        / budget_results["2025_average_quarterly_spend_cr"]
+    ) - 1
+) * 100
+
+print("\nRecommended January-March 2026 budget:")
+print(budget_results)
+
+print(
+    "\nTotal recommended budget:",
+    round(recommended_budget.sum(), 2),
+    "Cr"
+)
+
+budget_results.to_csv(
+    OUTPUT_FOLDER / "04_recommended_budget.csv",
+    index=False
+)
+
+print("\nBudget recommendation saved.")
+
+
+# ============================================================
+# CODE 5: FINAL RESULTS AND META EXPERIMENT REVIEW
+# ============================================================
+
+print("\n" + "=" * 60)
+print("5. FINAL RESULTS")
+print("=" * 60)
+
+print("\nMETA GEO-HOLDOUT EXPERIMENT")
+print("--------------------------")
+
+# Print the experiment file's actual columns and contents.
+# This avoids assuming column names that may differ in the file.
+
+print("\nExperiment file columns:")
+print(lift.columns.tolist())
+
+print("\nExperiment results:")
+print(lift.to_string(index=False))
+
+# Save a copy of the experiment results for the report
+lift.to_csv(
+    OUTPUT_FOLDER / "05_meta_experiment_results.csv",
+    index=False
+)
+
+print("\nMODEL COMPARISON")
+print("----------------")
+
+comparison = pd.DataFrame({
+    "model": [
+        "Raw spend OLS reference",
+        "Improved adstock and controls model"
+    ],
+    "r_squared": [
+        baseline_r2,
+        test_r2
+    ],
+    "mae_rupees": [
+        baseline_mae,
+        test_mae
+    ]
+})
+
+print(comparison)
+
+comparison.to_csv(
+    OUTPUT_FOLDER / "05_model_comparison.csv",
+    index=False
+)
+
+print("\nFINAL BUDGET SUMMARY")
+print("--------------------")
+
+for _, row in budget_results.iterrows():
+    print(
+        row["channel"],
+        ": ₹",
+        round(row["recommended_budget_cr"], 2),
+        "Cr"
+    )
+
+print("\nAll output files are saved in:")
+print(OUTPUT_FOLDER)
+
+print("\nASSIGNMENT ANALYSIS COMPLETED.")
